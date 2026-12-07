@@ -14,6 +14,9 @@ const ui = {
   nav: false,
   drawer: false,
   connectors: null,
+  connectorQuery: '',
+  connectorFilter: 'all',
+  loadingConnectors: false,
   probing: false,
   attachment: null,
   uploading: false,
@@ -329,6 +332,11 @@ async function boot() {
   app.addEventListener('submit', onSubmit);
   app.addEventListener('keydown', onKey);
   app.addEventListener('change', onFileChange);
+  app.addEventListener('input', (e) => {
+    if (e.target.id !== 'connector-search') return;
+    ui.connectorQuery = e.target.value;
+    setHTML($('connector-results'), connectorResultsHTML());
+  });
   presets = await api('/api/presets').catch(() => []);
   poll();
 }
@@ -481,7 +489,10 @@ function renderContent() {
   } else if (view === 'board') setHTML($('page'), boardHTML());
   else if (view === 'memory') setHTML($('page'), memoryHTML());
   else if (view === 'files') setHTML($('page'), filesHTML());
-  else if (view === 'connectors') setHTML($('page'), connectorsHTML());
+  else if (view === 'connectors') {
+    if (!ui.connectors) loadConnectors();
+    setHTML($('page'), connectorsHTML());
+  }
   else if (view === 'research') setHTML($('page'), researchHTML());
 }
 
@@ -781,38 +792,34 @@ function memoryHTML() {
 
 // ---------- connectors ----------
 
-const CONNECTOR_ART = {
-  slack: ['#472542', '#f4a994', 'SL', 'Team conversation', 'Bring team threads and agent replies into Slack.', 'chat'],
-  github: ['#252a46', '#b6a6ff', 'GH', 'Pull request review', 'Let agents read code changes and draft reviews.', 'code'],
-  linear: ['#302451', '#b6a0ff', 'LI', 'Issue tracking', 'Turn team tasks into issues and keep their status up to date.', 'rows'],
-  notion: ['#34302c', '#f0d7b1', 'NO', 'Docs & wikis', 'Read briefs and publish finished work to team pages.', 'docs'],
-  'google-drive': ['#163d34', '#8ee5ba', 'GD', 'Shared files', 'Give agents access to project files and notes.', 'tiles'],
-  jira: ['#1b3657', '#8dbdff', 'JI', 'Issues & knowledge', 'Connect project tickets and team documentation.', 'lanes'],
-  web: ['#45331b', '#efc575', 'WB', 'Public research', 'Read public web pages for research and context.', 'search'],
+const CONNECTOR_COPY = {
+  slack: 'Chat with agents in team threads',
+  github: 'Read code and draft pull request reviews',
+  linear: 'Create and update issues',
+  notion: 'Read briefs and publish pages',
+  'google-drive': 'Project files, docs, and notes',
+  jira: 'Track issues and read team documentation',
+  web: 'Read public pages for research',
+};
+const CONNECTOR_GROUPS = [
+  ['Team tools', ['slack', 'github', 'linear', 'jira']],
+  ['Files & research', ['google-drive', 'notion', 'web']],
+];
+
+// GitHub, Linear, Notion, and Jira paths from Simple Icons (CC0).
+const CONNECTOR_MARKS = {
+  slack: '<path fill="#36c5f0" d="M9 0a2.5 2.5 0 0 1 2.5 2.5V5H9a2.5 2.5 0 0 1 0-5"/><rect fill="#36c5f0" y="6.5" width="11.5" height="5" rx="2.5"/><path fill="#2eb67d" d="M24 9a2.5 2.5 0 0 1-2.5 2.5H19V9a2.5 2.5 0 0 1 5 0"/><rect fill="#2eb67d" x="12.5" width="5" height="11.5" rx="2.5"/><path fill="#ecb22e" d="M15 24a2.5 2.5 0 0 1-2.5-2.5V19H15a2.5 2.5 0 0 1 0 5"/><rect fill="#ecb22e" x="12.5" y="12.5" width="11.5" height="5" rx="2.5"/><path fill="#e01e5a" d="M0 15a2.5 2.5 0 0 1 2.5-2.5H5V15a2.5 2.5 0 0 1-5 0"/><rect fill="#e01e5a" x="6.5" y="12.5" width="5" height="11.5" rx="2.5"/>',
+  github: '<path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/>',
+  linear: '<path fill="#a5a9ff" d="M2.886 4.18A11.982 11.982 0 0 1 11.99 0C18.624 0 24 5.376 24 12.009c0 3.64-1.62 6.903-4.18 9.105L2.887 4.18ZM1.817 5.626l16.556 16.556c-.524.33-1.075.62-1.65.866L.951 7.277c.247-.575.537-1.126.866-1.65ZM.322 9.163l14.515 14.515c-.71.172-1.443.282-2.195.322L0 11.358a12 12 0 0 1 .322-2.195Zm-.17 4.862 9.823 9.824a12.02 12.02 0 0 1-9.824-9.824Z"/>',
+  notion: '<path d="M4.459 4.208c.746.606 1.026.56 2.428.466l13.215-.793c.28 0 .047-.28-.046-.326L17.86 1.968c-.42-.326-.981-.7-2.055-.607L3.01 2.295c-.466.046-.56.28-.374.466zm.793 3.08v13.904c0 .747.373 1.027 1.214.98l14.523-.84c.841-.046.935-.56.935-1.167V6.354c0-.606-.233-.933-.748-.887l-15.177.887c-.56.047-.747.327-.747.933zm14.337.745c.093.42 0 .84-.42.888l-.7.14v10.264c-.608.327-1.168.514-1.635.514-.748 0-.935-.234-1.495-.933l-4.577-7.186v6.952L12.21 19s0 .84-1.168.84l-3.222.186c-.093-.186 0-.653.327-.746l.84-.233V9.854L7.822 9.76c-.094-.42.14-1.026.793-1.073l3.456-.233 4.764 7.279v-6.44l-1.215-.139c-.093-.514.28-.887.747-.933zM1.936 1.035l13.31-.98c1.634-.14 2.055-.047 3.082.7l4.249 2.986c.7.513.934.653.934 1.213v16.378c0 1.026-.373 1.634-1.68 1.726l-15.458.934c-.98.047-1.448-.093-1.962-.747l-3.129-4.06c-.56-.747-.793-1.306-.793-1.96V2.667c0-.839.374-1.54 1.447-1.632z"/>',
+  'google-drive': '<path fill="#0f9d58" d="M8.2 2.3h6.9L6.9 16.6l-3.5 6-3.4-6z"/><path fill="#fbbc04" d="M8.2 2.3h6.9L24 16.6h-7z"/><path fill="#4285f4" d="M6.9 16.6H24l-3.5 6H3.4z"/>',
+  jira: '<path fill="#4a9cff" d="M11.571 11.513H0a5.218 5.218 0 0 0 5.232 5.215h2.13v2.057A5.215 5.215 0 0 0 12.575 24V12.518a1.005 1.005 0 0 0-1.005-1.005zm5.723-5.756H5.736a5.215 5.215 0 0 0 5.215 5.214h2.129v2.058a5.218 5.218 0 0 0 5.215 5.214V6.758a1.001 1.001 0 0 0-1.001-1.001zM23.013 0H11.455a5.215 5.215 0 0 0 5.215 5.215h2.129v2.057A5.215 5.215 0 0 0 24 12.483V1.005A1.001 1.001 0 0 0 23.013 0Z"/>',
+  web: '<g fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.3" ry="10"/><path d="M2 12h20M4.5 6.5h15m-15 11h15"/></g>',
 };
 
-function connectorArt(c) {
-  return CONNECTOR_ART[c.id] ?? ['#28343a', '#a8d7e8', 'MC', 'Custom connector', c.why ?? 'Connect an MCP server.', 'tiles'];
-}
-
-function connectorCover(c) {
-  const [ink, accent, , category, , layout] = connectorArt(c);
-  const drawings = {
-    chat: '<path fill="currentColor" opacity=".25" d="M92 48h170v21H92zm47 34h145v22H139z"/><path stroke="currentColor" stroke-width="3" d="M104 58h81m-34 34h95"/><circle fill="currentColor" cx="73" cy="58" r="8"/><circle fill="currentColor" cx="123" cy="93" r="8"/>',
-    code: '<path stroke="currentColor" stroke-width="3" opacity=".75" d="M73 49h80m-68 13h139m-139 13h95m-107 13h175m-163 13h124"/><path fill="currentColor" opacity=".2" d="M67 68h194v14H67z"/>',
-    rows: '<path fill="currentColor" opacity=".22" d="M65 47h212v16H65zm0 22h212v16H65zm0 22h212v16H65z"/><path stroke="currentColor" stroke-width="3" d="M89 55h111m-111 22h76m-76 22h130"/><path fill="currentColor" d="M73 52h6v6h-6zm0 22h6v6h-6zm0 22h6v6h-6z"/>',
-    docs: '<path fill="currentColor" opacity=".22" d="M83 47h168v63H83z"/><path stroke="currentColor" stroke-width="3" d="M96 60h84m-84 14h137m-137 10h120m-120 10h93"/>',
-    tiles: '<path fill="currentColor" opacity=".23" d="M66 51h63v50H66zm70 0h63v50h-63zm70 0h63v50h-63z"/><path stroke="currentColor" stroke-width="2.5" d="M77 88h38m32 0h38m32 0h38"/><path fill="currentColor" d="M77 64h12v12H77zm70 0h12v12h-12zm70 0h12v12h-12z"/>',
-    lanes: '<path fill="currentColor" opacity=".14" d="M63 48h66v63H63zm74 0h66v63h-66zm74 0h66v63h-66z"/><path stroke="currentColor" stroke-width="3" d="M72 56h24m50 0h24m50 0h24"/><path fill="currentColor" opacity=".55" d="M72 65h48v11H72zm0 17h48v11H72zm74-17h48v11h-48zm74 0h48v11h-48zm0 17h48v11h-48zm0 16h48v7h-48z"/>',
-    search: '<rect x="71" y="46" width="198" height="19" rx="8" fill="currentColor" opacity=".24"/><circle cx="87" cy="55" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-width="2" d="m90 58 4 4m9-7h76m-98 23h133m-133 9h86m-86 12h114m-114 9h68"/><path fill="currentColor" opacity=".25" d="M224 73h38v38h-38z"/>',
-  };
-  return `<div class="conn-cover" style="--conn-ink:${ink};--conn-accent:${accent}">
-    <svg viewBox="0 0 340 132" width="340" height="132" aria-hidden="true">
-      <circle cx="293" cy="36" r="75" fill="currentColor" opacity=".1"/><circle cx="49" cy="124" r="60" fill="currentColor" opacity=".08"/>
-      <rect x="49" y="19" width="242" height="105" rx="8" fill="#14141b" opacity=".9" stroke="currentColor" stroke-opacity=".35"/>
-      <path d="M49 37h242" stroke="currentColor" opacity=".25"/><circle cx="62" cy="28" r="2" fill="currentColor"/><circle cx="70" cy="28" r="2" fill="currentColor" opacity=".65"/><circle cx="78" cy="28" r="2" fill="currentColor" opacity=".4"/>
-      ${drawings[layout]}
-    </svg><span>${category}</span></div>`;
+function connectorLogo(c) {
+  const mark = Object.hasOwn(CONNECTOR_MARKS, c.id) ? CONNECTOR_MARKS[c.id] : null;
+  return `<span class="conn-logo" aria-hidden="true">${mark ? `<svg viewBox="0 0 24 24" fill="currentColor">${mark}</svg>` : icon('plug')}</span>`;
 }
 
 function connectorStatus(c) {
@@ -821,37 +828,49 @@ function connectorStatus(c) {
 }
 
 function connectorsHTML() {
-  if (!ui.connectors) {
-    loadConnectors();
-    return '<div class="muted pad">Loading connectors…</div>';
-  }
-  const connected = ui.connectors.filter((c) => c.status === 'ready' && c.probe?.ok !== false).length;
   return `
-    <div class="workspace-view connectors-view">
-    <div class="page-head workspace-head">
-      <div><div class="eyebrow">Workspace / Integrations</div><h2>Connectors</h2><p>Connect the tools your agents use to read, research, and get work done.</p></div>
-      <button class="btn" data-act="probe" ${ui.probing ? 'disabled' : ''}>${icon('refresh')} ${ui.probing ? 'Testing…' : 'Test connections'}</button>
-    </div>
-    <div class="conn-section-title"><h3>All connectors</h3><span class="view-count">${connected} connected</span></div>
-    <div class="conn-grid">
-      ${ui.connectors.map((c) => {
-        const [ink, accent, mark, , description] = connectorArt(c);
-        return `<button type="button" class="conn-card" data-act="modal" data-modal="connector" data-id="${esc(c.id)}">
-          ${connectorCover(c)}
-          <div class="conn-card-body">
-            <div class="conn-card-title"><span class="conn-mark" style="--conn-ink:${ink};--conn-accent:${accent}">${mark}</span><h3>${esc(c.label)}</h3></div>
-            <p>${esc(description)}</p>
-            <div class="conn-card-foot">${connectorStatus(c)}<span>${c.status === 'ready' ? 'Details' : 'Setup'} <span aria-hidden="true">→</span></span></div>
-          </div>
-        </button>`;
-      }).join('')}
-    </div>
-    ${ui.connectors.length ? '' : '<p class="view-callout">No connectors loaded. Use Test connections to try again.</p>'}
-    <details class="conn-custom"><summary>Using a custom MCP server?</summary><p>Set <code>MCP_SERVERS</code> to a JSON list of remote servers, or add <code>mcp.config.json</code> next to <code>server.js</code>. Local command servers only work when you run Triad locally.</p></details>
+    <div class="connectors-view">
+      <header class="conn-head"><h2>${icon('plug')} Connectors</h2><button class="conn-add" type="button" data-act="modal" data-modal="connector-add">Add <span aria-hidden="true">⌄</span></button></header>
+      <label class="conn-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg><input id="connector-search" data-key="connector-query" type="text" role="searchbox" inputmode="search" aria-label="Search connectors" placeholder="Search connectors" value="${esc(ui.connectorQuery)}"></label>
+      <div class="conn-controls">
+        <div class="conn-filters" role="group" aria-label="Filter connectors">
+          ${[['all', 'All connectors'], ['connected', 'Connected']].map(([key, label]) => `<button type="button" data-act="connector-filter" data-filter="${key}" aria-pressed="${ui.connectorFilter === key}">${label}</button>`).join('')}
+        </div>
+        <button type="button" class="conn-test" data-act="probe" ${ui.probing ? 'disabled' : ''}>${ui.probing ? 'Testing…' : 'Test connections'} ${icon('refresh')}</button>
+      </div>
+      <div id="connector-results">${connectorResultsHTML()}</div>
     </div>`;
 }
 
+function connectorResultsHTML() {
+  if (!ui.connectors) return '<p class="conn-empty" role="status">Loading connectors…</p>';
+  if (!ui.connectors.length) return '<p class="conn-empty" role="status">No connectors loaded. Use Test connections to try again.</p>';
+  const query = ui.connectorQuery.trim().toLowerCase();
+  const description = (c) => (Object.hasOwn(CONNECTOR_COPY, c.id) ? CONNECTOR_COPY[c.id] : c.why) || 'Custom MCP connector';
+  const visible = ui.connectors.filter((c) => {
+    const connected = c.status === 'ready' && c.probe?.ok !== false;
+    return (ui.connectorFilter === 'all' || connected) && `${c.label} ${description(c)}`.toLowerCase().includes(query);
+  });
+  if (!visible.length) return `<p class="conn-empty" role="status">${query ? 'No connectors match your search.' : 'No connected tools yet.'}</p>`;
+  const renderGroup = (title, items) => items.length ? `<section class="conn-section">
+    <h3>${title}</h3><ul class="conn-grid">${items.map((c) => {
+      const failed = c.probe && !c.probe.ok;
+      const connected = c.status === 'ready' && !failed;
+      const action = failed ? 'Check failed' : connected ? 'Connected' : c.status === 'local_only' ? 'Local only' : 'Setup';
+      return `<li><button type="button" class="conn-row" data-act="modal" data-modal="connector" data-id="${esc(c.id)}" aria-label="${esc(`${c.label} — ${action}`)}">
+        ${connectorLogo(c)}<span class="conn-copy"><strong>${esc(c.label)}</strong><span>${esc(description(c))}</span></span>
+        <span class="conn-row-action" title="${action}">${icon(failed ? 'alert' : connected ? 'check' : c.status === 'local_only' ? 'lock' : 'plus')}</span>
+      </button></li>`;
+    }).join('')}</ul></section>` : '';
+  if (query || ui.connectorFilter === 'connected') return renderGroup(query ? 'Search results' : 'Connected', visible);
+  const known = CONNECTOR_GROUPS.flatMap(([, ids]) => ids);
+  return CONNECTOR_GROUPS.map(([title, ids]) => renderGroup(title, ids.map((id) => visible.find((c) => c.id === id)).filter(Boolean))).join('') +
+    renderGroup('Custom connectors', visible.filter((c) => !known.includes(c.id)));
+}
+
 async function loadConnectors(probe = false) {
+  if (ui.loadingConnectors) return;
+  ui.loadingConnectors = true;
   try {
     ui.probing = probe;
     if (probe) renderContent();
@@ -862,6 +881,7 @@ async function loadConnectors(probe = false) {
     ui.connectors = ui.connectors ?? [];
   }
   ui.probing = false;
+  ui.loadingConnectors = false;
   renderContent();
 }
 
@@ -1033,12 +1053,19 @@ function observerPanelHTML() {
 
 function modalHTML() {
   if (!ui.modal) return '';
+  if (ui.modal.type === 'connector-add') {
+    return `<div class="overlay" data-act="close"><div class="dialog wide connector-dialog" role="dialog" aria-labelledby="connector-add-title">
+      <header><h3 id="connector-add-title">Add a custom connector</h3><button class="ghost" type="button" data-act="close" aria-label="Close setup">${icon('x')}</button></header>
+      <p>To add a remote MCP server, set <code>MCP_SERVERS</code> in Triad’s environment or add <code>mcp.config.json</code> next to <code>server.js</code>. Local command servers only work when you run Triad locally.</p>
+      <p>To set up a listed connector, open its row for instructions.</p>
+    </div></div>`;
+  }
   if (ui.modal.type === 'connector') {
     const c = ui.connectors?.find((item) => item.id === ui.modal.id);
     if (!c) return '';
     return `<div class="overlay" data-act="close"><div class="dialog wide connector-dialog" role="dialog" aria-labelledby="connector-title">
-      <header><div><h3 id="connector-title">${esc(c.label)}</h3>${connectorStatus(c)}</div><button class="ghost" type="button" data-act="close" aria-label="Close connector details">${icon('x')}</button></header>
-      <p>${esc(c.why ?? connectorArt(c)[4])}</p>
+      <header><div class="conn-dialog-name">${connectorLogo(c)}<div><h3 id="connector-title">${esc(c.label)}</h3>${connectorStatus(c)}</div></div><button class="ghost" type="button" data-act="close" aria-label="Close connector details">${icon('x')}</button></header>
+      <p>${esc(c.why ?? 'Custom MCP connector')}</p>
       <div class="conn-meta"><span class="tag">${esc(c.transport)}</span></div>
       ${c.probe ? (c.probe.ok ? `<div class="probe ok">${icon('check')} ${esc(c.probe.tools)} tools available</div>` : `<div class="probe err">${icon('alert')} ${esc(c.probe.error)}</div>`) : ''}
       ${c.setup ? `<section><h4>Setup</h4><div class="md">${md(c.setup)}</div><div class="conn-meta">${(c.env ?? []).map((e) => `<code>${esc(e)}</code>`).join('')}</div></section>` : ''}
@@ -1180,6 +1207,7 @@ function onClick(e) {
     },
     settings: () => (ui.settings = !ui.settings),
     probe: () => loadConnectors(true),
+    'connector-filter': () => (ui.connectorFilter = el.dataset.filter),
     reset: () => confirm('Reset the whole session for everyone?') && act('reset'),
     logout: () => {
       location.search = '';
