@@ -1,6 +1,7 @@
 const PAIRS = ['A', 'B', 'C'];
 const VIEWERS = [...PAIRS, 'observer'];
 const CODE_KEY = 'triad-access-code';
+const UPLOAD_LIMIT = 3 * 1024 * 1024;
 const viewer = new URLSearchParams(location.search).get('as');
 const app = document.getElementById('app');
 const ui = {
@@ -16,6 +17,7 @@ const ui = {
   connectors: null,
   probing: false,
   seen: {},
+  groupDraft: null,
 };
 let state = null;
 let version = -1;
@@ -60,6 +62,8 @@ const ICONS = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   panel: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>',
   slack: '<rect x="3" y="10" width="8" height="3" rx="1.5"/><rect x="13" y="11" width="8" height="3" rx="1.5"/><rect x="10" y="3" width="3" height="8" rx="1.5"/><rect x="11" y="13" width="3" height="8" rx="1.5"/>',
+  file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10ZM13 3v7h7"/>',
+  clip: '<path d="m8 13 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 0 1-6-6l9-9a6 6 0 0 1 8 8l-9 9"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24">${ICONS[name] ?? ''}</svg>`;
 const LOGO = '<svg viewBox="0 0 24 24" fill="none" stroke="#ce9e33" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="6" r="2.4" fill="#ce9e33"/><circle cx="6" cy="17" r="2.4" fill="#ce9e33"/><circle cx="18" cy="17" r="2.4" fill="#ce9e33"/><path d="M12 8.5v3.5M10 13.2l-2.6 2M14 13.2l2.6 2" opacity=".8"/></svg>';
@@ -183,17 +187,41 @@ function setHTML(el, html, { stickBottom = false } = {}) {
   }
 }
 
-// Small, safe markdown: escapes first, then headings, lists, bold, italics, code, links.
+function webURL(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url;
+  } catch { /* Not an absolute web URL. */ }
+  return null;
+}
+
+const externalLink = (url, label) => `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+
+// Match inline tokens in raw text, then escape each value before producing HTML.
 function md(text = '') {
-  const inline = (s) =>
-    s
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-      .replace(/(^|\W)_([^_]+)_(?=\W|$)/g, '$1<i>$2</i>')
-      .replace(/(https?:\/\/[^\s<]+[^\s<.,;:)])/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  const inline = (s) => {
+    const tokens = /`([^`]+)`|\[([^\]]+)\]\(([^\s)]+)\)|(https?:\/\/[^\s<>]+)|\*\*([^*]+)\*\*|(?<!\w)_([^_]+)_(?!\w)/g;
+    let html = '';
+    let end = 0;
+    for (const match of s.matchAll(tokens)) {
+      const [raw, code, label, href, urlText, bold, italic] = match;
+      html += esc(s.slice(end, match.index));
+      end = match.index + raw.length;
+      if (code != null) html += `<code>${esc(code)}</code>`;
+      else if (bold != null) html += `<b>${esc(bold)}</b>`;
+      else if (italic != null) html += `<i>${esc(italic)}</i>`;
+      else {
+        const address = href ?? urlText.replace(/[.,;:!?)]+$/, '');
+        const url = webURL(address);
+        html += url ? externalLink(url, label ?? address) + (urlText ? esc(urlText.slice(address.length)) : '') : esc(raw);
+      }
+    }
+    return html + esc(s.slice(end));
+  };
   const out = [];
   let list = null;
-  for (const raw of esc(text).split('\n')) {
+  for (const raw of String(text ?? '').split('\n')) {
     const line = raw.trimEnd();
     const item = line.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
     if (item) {
@@ -296,6 +324,7 @@ async function boot() {
   app.addEventListener('click', onClick);
   app.addEventListener('submit', onSubmit);
   app.addEventListener('keydown', onKey);
+  app.addEventListener('change', onChange);
   presets = await api('/api/presets').catch(() => []);
   poll();
 }
@@ -310,6 +339,9 @@ function waitingCount() {
 
 function render() {
   if (!state) return;
+  if (ui.groupDraft?.taskId !== state.task?.id) {
+    ui.groupDraft = state.task ? { taskId: state.task.id, text: '', file: null, error: '', busy: false } : null;
+  }
   if (!PAIRS.includes(viewer) && ui.view === 'dm') ui.view = 'team';
   const shell = app.querySelector('.shell');
   if (shell) {
@@ -436,6 +468,7 @@ function renderContent() {
   if (view === 'team') {
     setHTML($('feed'), state.task ? teamFeedHTML() : emptyTaskHTML(), { stickBottom: true });
     setHTML($('composer'), composerHTML('group'));
+    renderGroupDraft();
   } else if (view === 'dm') {
     setHTML($('feed'), dmFeedHTML(), { stickBottom: true });
     setHTML($('composer'), composerHTML('pair'));
@@ -460,6 +493,7 @@ function emptyTaskHTML() {
 function avatarFor(m) {
   if (m.kind === 'system') return `<div class="avatar sys">${LOGO}</div>`;
   const p = pair(m.pairId);
+  if (!p) return `<div class="avatar guest">${m.source === 'slack' ? icon('slack') : esc(initials(m.authorLabel ?? 'Guest'))}</div>`;
   return m.kind === 'agent' ? `<div class="avatar bot a-${m.pairId}">${icon('bot')}</div>` : `<div class="avatar a-${m.pairId}">${initials(p?.humanName)}</div>`;
 }
 
@@ -470,9 +504,12 @@ function traceFor(pairId, traceId) {
 }
 
 function messageHTML(m, { flaggable = false } = {}) {
-  if (m.kind === 'system') return `<div class="sysline">${esc(m.text)} <time>${time(m.ts)}</time></div>`;
+  if (m.kind === 'system') {
+    const done = m.text.startsWith('Done:');
+    return `<div class="sysline${done ? ' success' : ''}">${done ? icon('check') : ''} ${esc(m.text)} <time>${time(m.ts)}</time></div>`;
+  }
   const p = pair(m.pairId);
-  const name = m.kind === 'agent' ? `${esc(p?.agentName)} <span class="tag bot">AI</span> <small>for ${esc(first(p?.humanName))}</small>` : esc(p?.humanName);
+  const name = m.kind === 'agent' && p ? `${esc(p.agentName)} <span class="tag bot">AI</span> <small>for ${esc(first(p.humanName))}</small>` : esc(p?.humanName ?? m.authorLabel ?? 'Guest');
   const tags = [
     m.viaDraft === 'direct' ? `<span class="tag ok">${icon('check')} approved by ${esc(first(p?.humanName))}</span>` : '',
     m.viaDraft === 'adapt' ? `<span class="tag ok">${icon('edit')} edited by ${esc(first(p?.humanName))}</span>` : '',
@@ -487,7 +524,8 @@ function messageHTML(m, { flaggable = false } = {}) {
       ${avatarFor(m)}
       <div class="msg-body">
         <div class="msg-head"><b>${name}</b><time>${time(m.ts)}</time>${tags}</div>
-        <div class="md">${md(m.text)}</div>
+        <div class="md">${md(messageText(m))}</div>
+        ${m.files?.length ? `<div class="file-chips">${m.files.map((id) => fileChip(id)).join('')}</div>` : ''}
         ${
           m.kind === 'agent' && (trace || m.rationale)
             ? `<button class="why" data-act="trace" data-id="${m.id}">${icon('brain')} ${open ? 'Hide' : 'Show'} reasoning${trace ? ` · ${trace.steps.length} step${trace.steps.length === 1 ? '' : 's'}` : ''}</button>
@@ -504,6 +542,35 @@ function messageHTML(m, { flaggable = false } = {}) {
           : ''
       }
     </div>`;
+}
+
+const findFile = (id) => (state.files ?? []).find((f) => f.id === id);
+
+function messageText(m) {
+  const files = (m.files ?? []).map(findFile);
+  if (!files.length || files.some((f) => !f)) return m.text;
+  const labels = files.map((f) => `${f.name} [${f.id}]`).join(', ');
+  const footer = `${m.source === 'slack' ? 'Shared:' : 'Shared a file:'} ${labels}`;
+  if (m.text === footer) return '';
+  return m.text.endsWith(`\n${footer}`) ? m.text.slice(0, -footer.length - 1) : m.text;
+}
+
+function fileChip(id) {
+  const name = findFile(id)?.name ?? 'File no longer available';
+  return `<button type="button" class="btn sm file-chip" data-act="modal" data-modal="file" data-id="${esc(id)}" title="${esc(name)}">${icon('file')}<span>${esc(name)}</span></button>`;
+}
+
+function fileOwner(file) {
+  const source = file.source === 'slack' ? 'Slack' : file.source === 'app' ? 'Triad' : file.source || 'Unknown source';
+  return `${esc(source)} · Shared by ${esc(file.by || 'Unknown')}`;
+}
+
+function filesPanelHTML() {
+  const files = (state.files ?? []).slice().reverse().sort((a, b) => b.ts - a.ts);
+  return `<section class="p-sec">
+    <h4>${icon('file')} Files <em class="badge">${files.length}</em></h4>
+    ${files.length ? `<ul class="plain file-list">${files.map((f) => `<li>${fileChip(f.id)}<small>${fileOwner(f)}</small></li>`).join('')}</ul>` : '<p class="hint">No shared files yet.</p>'}
+  </section>`;
 }
 
 function traceHTML(t) {
@@ -586,9 +653,34 @@ function composerHTML(channel) {
   }
   const ph = channel === 'group' ? `Message #${state.workspace.channel}` : `Message ${me.agentName}`;
   return `<form class="composer" data-form="post" data-channel="${channel}">
-    <textarea data-key="compose-${channel}" name="text" rows="1" placeholder="${esc(ph)}"></textarea>
-    <button class="send" type="submit" title="Send">${icon('send')}</button>
+    <div class="compose-row">
+      ${channel === 'group' ? `<input type="file" id="team-file" hidden><button class="ghost" type="button" data-act="pick-file" title="Attach file (up to 3 MB)" aria-label="Attach file">${icon('clip')}</button>` : ''}
+      <textarea data-key="compose-${channel}" name="text" rows="1" placeholder="${esc(ph)}" aria-label="${esc(ph)}"></textarea>
+      <button class="send" type="submit" title="Send" aria-label="Send">${icon('send')}</button>
+    </div>
+    ${channel === 'group' ? '<div id="team-attachment"></div><div class="compose-error err" id="team-upload-error" role="alert"></div>' : ''}
   </form>`;
+}
+
+function renderGroupDraft() {
+  const picker = $('team-file');
+  if (!picker || !ui.groupDraft) return;
+  const { text, file, busy, error } = ui.groupDraft;
+  const form = picker.form;
+  const ta = form.elements.text;
+  if (ta.value !== text) {
+    ta.value = text;
+    sizeComposer(ta);
+  }
+  ta.readOnly = busy;
+  form.querySelector('[data-act="pick-file"]').disabled = busy;
+  form.querySelector('.send').disabled = busy;
+  setHTML($('team-attachment'), file ? `<div class="compose-file">
+    ${icon('file')}<span title="${esc(file.name)}">${esc(file.name)}</span>
+    ${busy ? '<small role="status">Uploading…</small>' : `<button class="ghost" type="button" data-act="remove-file" title="Remove attachment" aria-label="Remove attachment">${icon('x')}</button>`}
+  </div>` : '');
+  const alert = $('team-upload-error');
+  if (alert.textContent !== error) alert.textContent = error;
 }
 
 // ---------- board ----------
@@ -602,6 +694,7 @@ function boardHTML() {
     return `<button class="card" data-act="modal" data-modal="task-detail" data-id="${t.id}">
       <div class="card-title">${esc(t.title)}</div>
       ${t.detail ? `<div class="card-detail">${esc(t.detail.slice(0, 120))}</div>` : ''}
+      ${t.due ? `<div class="card-detail">Due: ${esc(t.due)}</div>` : ''}
       <div class="card-foot">
         ${owner ? `<span class="owner"><span class="avatar xs a-${owner.id}">${initials(owner.humanName)}</span>${esc(first(owner.humanName))}</span>` : '<span class="owner muted">Unassigned</span>'}
         ${t.artifacts.length ? `<span class="tag ${pending ? 'warn' : 'ok'}">${icon('check')} ${t.artifacts.length} deliverable${t.artifacts.length > 1 ? 's' : ''}${pending ? ' · needs sign-off' : ''}</span>` : ''}
@@ -769,6 +862,25 @@ function researchHTML() {
 
 // ---------- right panel ----------
 
+function reviewHTML(args = {}) {
+  const { url, event, body, repo, number, comments } = args ?? {};
+  const supplied = webURL(url);
+  const repoName = String(repo ?? '').replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '');
+  const prNumber = Number(number);
+  const target = supplied?.origin === 'https://github.com' && /^\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?:\/|$)/.test(supplied.pathname)
+    ? supplied
+    : !url && /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(prNumber) && prNumber > 0
+      ? webURL(`https://github.com/${repoName}/pull/${prNumber}`)
+      : null;
+  const verdict = ['APPROVE', 'REQUEST_CHANGES', 'COMMENT'].includes(event) ? event : 'COMMENT';
+  return `<div class="review">
+    <div><b>Pull request:</b> ${target ? externalLink(target, target.href) : esc(url || (repoName && number ? `${repoName} #${number}` : 'No pull request specified'))}</div>
+    <div><b>Review event:</b> <span class="tag ${verdict === 'APPROVE' ? 'ok' : verdict === 'REQUEST_CHANGES' ? 'warn' : ''}">${verdict}</span></div>
+    <div class="md draft-text">${body ? md(body) : '<span class="muted">No review body.</span>'}</div>
+    ${Array.isArray(comments) && comments.length ? `<details><summary>Line comments (${comments.length})</summary><pre>${esc(JSON.stringify(comments, null, 2))}</pre></details>` : ''}
+  </div>`;
+}
+
 function effectLine(e) {
   const owner = (id) => (id ? esc(first(pair(id)?.humanName)) : 'nobody');
   switch (e.type) {
@@ -783,7 +895,7 @@ function effectLine(e) {
     case 'message_agent':
       return `${icon('bot')} Message ${esc(pair(e.to)?.agentName)}: ${esc(e.text.slice(0, 140))}`;
     case 'external_action':
-      return `${icon('plug')} Run <code>${esc(e.tool)}</code><details><summary>Arguments</summary><pre>${esc(JSON.stringify(e.args, null, 2))}</pre></details>`;
+      return `${icon('plug')} Run <code>${esc(e.tool)}</code>${e.tool === 'github.create_pr_review' ? reviewHTML(e.args) : `<details><summary>Arguments</summary><pre>${esc(JSON.stringify(e.args, null, 2))}</pre></details>`}`;
     default:
       return esc(e.type);
   }
@@ -822,7 +934,7 @@ function panelHTML() {
     .map(
       (a) => `<div class="draft approval">
       <div class="draft-head">${icon('plug')} ${esc(pair(a.pairId)?.agentName)} wants to run <code>${esc(a.tool)}</code></div>
-      <pre>${esc(JSON.stringify(a.args, null, 2))}</pre>
+      ${a.tool === 'github.create_pr_review' ? reviewHTML(a.args) : `<pre>${esc(JSON.stringify(a.args, null, 2))}</pre>`}
       ${me.mode === 'agent' ? '<p class="hint">Switch to a mode where you take part to approve.</p>' : `<div class="row"><button class="btn sm primary" data-act="action" data-id="${a.id}" data-decision="approve">Approve</button><button class="btn sm ghost-danger" data-act="action" data-id="${a.id}" data-decision="reject">Reject</button></div>`}
     </div>`
     )
@@ -858,11 +970,12 @@ function panelHTML() {
     <section class="p-sec"><h4>How you work on this task</h4>${modeSel}</section>
     ${drafts ? `<section class="p-sec"><h4>Waiting for you <em class="badge">${mine.drafts.length}</em></h4>${drafts}</section>` : ''}
     ${approvals || signoffHTML ? `<section class="p-sec"><h4>Team approvals <em class="badge">${pendingApprovals.length + signoffs.length}</em></h4>${approvals}${signoffHTML}</section>` : ''}
+    ${filesPanelHTML()}
     <section class="p-sec"><h4>${icon('brain')} Recent reasoning</h4>${recent || '<p class="hint">Each turn your agent plans, uses tools, and gets reviewed. The steps appear here.</p>'}</section>`;
 }
 
 function observerPanelHTML() {
-  const approvals = state.approvals.slice(-8).reverse().map((a) => `<li><code>${esc(a.tool)}</code> <span class="tag ${a.status === 'done' ? 'ok' : a.status === 'pending' ? 'warn' : ''}">${a.status}</span><small>${esc(pair(a.pairId)?.agentName)}</small></li>`).join('');
+  const approvals = state.approvals.slice(-8).reverse().map((a) => `<li><code>${esc(a.tool)}</code> <span class="tag ${a.status === 'done' ? 'ok' : a.status === 'pending' ? 'warn' : ''}">${a.status}</span><small>${esc(pair(a.pairId)?.agentName)}</small>${a.tool === 'github.create_pr_review' ? `<details><summary>Review details</summary>${reviewHTML(a.args)}</details>` : ''}</li>`).join('');
   return `
     <section class="p-sec"><h4>Team</h4>
       ${state.pairs
@@ -874,6 +987,7 @@ function observerPanelHTML() {
       <p class="hint">Badges show pending drafts per teammate.</p>
     </section>
     <section class="p-sec"><h4>Outside-platform actions</h4><ul class="plain">${approvals || '<li class="muted">None yet</li>'}</ul></section>
+    ${filesPanelHTML()}
     <section class="p-sec"><h4>Queue</h4><p class="hint">${state.queued ? `${state.queued} job${state.queued > 1 ? 's' : ''} waiting` : 'Idle'}</p></section>`;
 }
 
@@ -881,6 +995,19 @@ function observerPanelHTML() {
 
 function modalHTML() {
   if (!ui.modal) return '';
+  if (ui.modal.type === 'file') {
+    const file = findFile(ui.modal.id);
+    const url = file?.source === 'slack' ? webURL(file.url) : null;
+    return `<div class="overlay" data-act="close"><div class="dialog file-dialog" role="dialog" aria-modal="true" aria-labelledby="file-title">
+      <header><div><h3 id="file-title">${esc(file?.name ?? 'File no longer available')}</h3>${file ? `<small>${fileOwner(file)}</small>` : ''}</div>
+      <button class="ghost" data-act="close" aria-label="Close file preview">${icon('x')}</button></header>
+      ${file ? `<div class="sub">Extracted text preview</div>
+        ${file.preview ? `<pre>${esc(file.preview)}${file.chars > file.preview.length ? '…' : ''}</pre>` : '<p class="hint">No text preview available.</p>'}
+        ${file.note ? `<p class="hint">${esc(file.note)}</p>` : ''}
+        ${file.truncated ? '<p class="hint">The stored text was truncated.</p>' : ''}
+        ${url ? `<p>${externalLink(url, 'Open in Slack')}</p>` : ''}` : '<p class="hint">Only the most recent shared files are kept.</p>'}
+    </div></div>`;
+  }
   if (ui.modal.type === 'task') {
     return `<div class="overlay" data-act="close"><div class="dialog" role="dialog">
       <header><h3>New team task</h3><button class="ghost" data-act="close">${icon('x')}</button></header>
@@ -906,6 +1033,7 @@ function modalHTML() {
     const who = (by) => (by?.pairId ? `${esc(by.kind === 'agent' ? pair(by.pairId)?.agentName : pair(by.pairId)?.humanName)}` : 'system');
     return `<div class="overlay" data-act="close"><div class="dialog wide" role="dialog">
       <header><div><h3>${esc(t.title)}</h3><small>${STATUS_LABEL[t.status]} · ${t.owner ? `owner ${esc(pair(t.owner)?.humanName)}` : 'unassigned'}</small></div><button class="ghost" data-act="close">${icon('x')}</button></header>
+      ${t.due ? `<p class="muted">Due: ${esc(t.due)}</p>` : ''}
       ${t.detail ? `<p>${esc(t.detail)}</p>` : ''}
       ${
         t.artifacts.length
@@ -960,6 +1088,12 @@ function onClick(e) {
       ui.drawer = false;
     },
     trace: () => (ui.traces.has(id) ? ui.traces.delete(id) : ui.traces.add(id)),
+    'pick-file': () => $('team-file')?.click(),
+    'remove-file': () => {
+      if (!ui.groupDraft || ui.groupDraft.busy) return;
+      ui.groupDraft.file = null;
+      ui.groupDraft.error = '';
+    },
     flag: () => (ui.flagOpen = ui.flagOpen === id ? null : id),
     friction: () => {
       ui.flagOpen = null;
@@ -1007,6 +1141,69 @@ function onClick(e) {
   };
   handlers[a]?.();
   render();
+  if (a === 'modal' && ui.modal?.type === 'file') $('modal').querySelector('button')?.focus();
+  if (a === 'remove-file') $('composer').querySelector('[data-act="pick-file"]')?.focus();
+}
+
+function uploadValidation(file) {
+  if (!file.size) return 'The file is empty. Choose another file or remove the attachment.';
+  if (file.size > UPLOAD_LIMIT) return 'Files up to 3 MB can be uploaded. Choose a smaller file or remove the attachment.';
+  return '';
+}
+
+function onChange(e) {
+  const picker = e.target;
+  if (picker.id !== 'team-file' || ui.groupDraft?.busy || !picker.files.length) return;
+  const file = picker.files[0];
+  picker.value = '';
+  ui.groupDraft.file = file;
+  ui.groupDraft.error = uploadValidation(file);
+  renderGroupDraft();
+}
+
+function readBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = reader.onabort = () => reject(new Error('Could not read the file. Try selecting it again.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function submitGroup(ta) {
+  const draft = ui.groupDraft;
+  if (!draft || draft.busy) return;
+  const { file } = draft;
+  draft.text = ta.value;
+  const text = draft.text.trim();
+  if (!file) {
+    if (!text) return;
+    draft.text = '';
+    renderGroupDraft();
+    if (!(await act('post', { pairId: viewer, channel: 'group', text })) && !draft.text) {
+      draft.text = text;
+      renderGroupDraft();
+    }
+    return;
+  }
+  draft.error = uploadValidation(file);
+  if (draft.error) return renderGroupDraft();
+
+  draft.busy = true;
+  renderGroupDraft();
+  try {
+    const data = await readBase64(file);
+    if (ui.groupDraft !== draft) return;
+    await api('/api/upload', { method: 'POST', body: JSON.stringify({ pairId: viewer, name: file.name, type: file.type, data, text }) });
+    draft.file = null;
+    draft.text = '';
+    poll();
+  } catch (err) {
+    if (err.message !== 'unauthorized') draft.error = err.message;
+  } finally {
+    draft.busy = false;
+    renderGroupDraft();
+  }
 }
 
 async function onSubmit(e) {
@@ -1017,6 +1214,7 @@ async function onSubmit(e) {
   const kind = form.dataset.form;
   if (kind === 'post') {
     const ta = form.querySelector('textarea');
+    if (form.dataset.channel === 'group') return submitGroup(ta);
     const text = ta.value.trim();
     if (!text) return;
     ta.value = '';
@@ -1052,11 +1250,16 @@ function onKey(e) {
   }
 }
 
+function sizeComposer(ta) {
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
+}
+
 app.addEventListener('input', (e) => {
   const ta = e.target.closest('.composer textarea');
   if (ta) {
-    ta.style.height = 'auto';
-    ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
+    if (ta.form.dataset.channel === 'group' && ui.groupDraft) ui.groupDraft.text = ta.value;
+    sizeComposer(ta);
   }
 });
 

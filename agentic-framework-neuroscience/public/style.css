@@ -132,7 +132,8 @@ svg.i {
   --c0: var(--c);
 }
 .avatar.a-observer,
-.avatar.sys {
+.avatar.sys,
+.avatar.guest {
   background: #262626;
 }
 .avatar.sys svg {
@@ -754,6 +755,42 @@ textarea.input {
   font-size: 12.5px;
   padding: 6px 20px;
 }
+.sysline.success {
+  color: var(--success);
+  background: oklch(72% 0.14 155 / 0.08);
+  border: 1px solid oklch(72% 0.14 155 / 0.25);
+  border-radius: var(--r-md);
+  margin: 4px 20px;
+}
+.sysline.success svg {
+  margin-right: 4px;
+}
+.file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.file-chip {
+  max-width: 100%;
+}
+.file-chip span,
+.compose-file > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-list li {
+  display: grid;
+  justify-items: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+.file-list li small {
+  margin-left: 0;
+  overflow-wrap: anywhere;
+}
 .md p {
   margin: 2px 0;
 }
@@ -862,17 +899,48 @@ details summary {
   margin: 0 20px 16px;
   border: 1px solid var(--outline-strong);
   border-radius: var(--r-lg);
-  display: flex;
-  align-items: flex-end;
   padding: 6px 6px 6px 12px;
   background: var(--elevated);
   box-shadow: var(--shadow);
+}
+.compose-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.compose-row .ghost {
+  align-self: flex-end;
+  margin-bottom: 3px;
+}
+.compose-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 2px 6px;
+  border: 1px solid var(--outline);
+  border-radius: var(--r-sm);
+  font-size: 13px;
+}
+.compose-file small {
+  color: var(--muted);
+}
+.compose-error:not(:empty) {
+  margin: 6px 0 2px;
+  font-size: 12.5px;
+}
+.compose-row button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .composer:focus-within {
   border-color: var(--accent);
 }
 .composer textarea {
   flex: 1;
+  min-width: 0;
   border: 0;
   resize: none;
   outline: none;
@@ -1392,6 +1460,13 @@ details summary {
   border-radius: var(--r-sm);
   padding: 8px;
 }
+.review {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
 .effects ul {
   margin: 0;
   padding-left: 0;
@@ -1457,6 +1532,9 @@ details summary {
 }
 .dialog.wide {
   width: min(900px, 100%);
+}
+.file-dialog h3 {
+  overflow-wrap: anywhere;
 }
 .dialog > header {
   display: flex;
