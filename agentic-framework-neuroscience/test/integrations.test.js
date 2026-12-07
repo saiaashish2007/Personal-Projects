@@ -7,9 +7,10 @@ import { verifySlackSignature } from '../src/slack.js';
 import { Session } from '../src/session.js';
 import { PRESETS } from '../src/presets.js';
 import { assertPublicUrl, htmlToText } from '../src/mcp/web.js';
+import { callTool, loadTools } from '../src/mcp/registry.js';
 
 // A tiny Streamable HTTP MCP server. `sse` switches responses to text/event-stream.
-function fakeMcpServer({ sse }) {
+function fakeMcpServer({ sse, pages }) {
   const seen = [];
   const server = http.createServer(async (req, res) => {
     let raw = '';
@@ -21,7 +22,9 @@ function fakeMcpServer({ sse }) {
       msg.method === 'initialize'
         ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } }
         : msg.method === 'tools/list'
-          ? msg.params?.cursor
+          ? pages
+            ? pages[msg.params?.cursor ?? 'first']
+            : msg.params?.cursor
             ? { tools: [{ name: 'create_issue', description: 'Create an issue', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } }] }
             : { tools: [{ name: 'search_issues', annotations: { readOnlyHint: true } }], nextCursor: 'p2' }
           : { content: [{ type: 'text', text: `called ${msg.params.name} with ${JSON.stringify(msg.params.arguments)}` }] };
@@ -48,6 +51,33 @@ for (const sse of [false, true]) {
     }
   });
 }
+
+test('Linear issue tools survive the connector cap even when listed on a later page', async (t) => {
+  const { server, url } = await fakeMcpServer({
+    sse: false,
+    pages: {
+      first: { tools: Array.from({ length: 16 }, (_, i) => ({ name: `attachment_${i}` })), nextCursor: 'p2' },
+      p2: { tools: ['get_issue', 'list_issues', 'save_issue'].map((name) => ({ name })) },
+    },
+  });
+  t.after(() => server.close());
+  const keys = ['LINEAR_API_KEY', 'MCP_SERVERS'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  });
+  process.env.LINEAR_API_KEY = 'test-key';
+  process.env.MCP_SERVERS = JSON.stringify([{ id: 'linear', url }]);
+  const { tools } = await loadTools({ force: true });
+  const linear = tools.filter((t) => t.server === 'linear');
+  assert.deepEqual(linear.map((t) => [t.name, t.readOnly]), [
+    ['linear.get_issue', true], ['linear.list_issues', true], ['linear.save_issue', false],
+  ]);
+  assert.equal(await callTool('linear.get_issue', { id: 'SAI-8' }), 'called get_issue with {"id":"SAI-8"}');
+});
 
 test('model replies with raw newlines inside strings still parse', async () => {
   const { parseJson } = await import('../src/llm.js');

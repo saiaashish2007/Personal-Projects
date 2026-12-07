@@ -45,6 +45,11 @@ export const CATALOG = [
     url: 'https://mcp.linear.app/mcp',
     headers: { Authorization: 'Bearer ${LINEAR_API_KEY}' },
     env: ['LINEAR_API_KEY'],
+    tools: [
+      'get_issue', 'list_issues', 'save_issue', 'list_issue_statuses', 'list_issue_labels',
+      'get_project', 'list_projects', 'list_comments', 'save_comment',
+      'list_teams', 'list_users', 'get_user', 'list_cycles', 'get_document', 'list_documents', 'save_document',
+    ],
     setup: "Set LINEAR_API_KEY to a personal API key. Uses Linear's official remote MCP server.",
   },
   {
