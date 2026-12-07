@@ -1,7 +1,6 @@
 const PAIRS = ['A', 'B', 'C'];
 const VIEWERS = [...PAIRS, 'observer'];
 const CODE_KEY = 'triad-access-code';
-const UPLOAD_LIMIT = 3 * 1024 * 1024;
 const viewer = new URLSearchParams(location.search).get('as');
 const app = document.getElementById('app');
 const ui = {
@@ -16,8 +15,9 @@ const ui = {
   drawer: false,
   connectors: null,
   probing: false,
+  attachment: null,
+  uploading: false,
   seen: {},
-  groupDraft: null,
 };
 let state = null;
 let version = -1;
@@ -31,6 +31,7 @@ const esc = (s = '') => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<
 const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const $ = (id) => document.getElementById(id);
 const pair = (id) => state?.pairs.find((p) => p.id === id);
+const sharedFile = (id) => state.files?.find((f) => f.id === id);
 const first = (name = '') => name.split(' ')[0];
 const initials = (name = '') => name.split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase();
 
@@ -62,8 +63,6 @@ const ICONS = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   panel: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>',
   slack: '<rect x="3" y="10" width="8" height="3" rx="1.5"/><rect x="13" y="11" width="8" height="3" rx="1.5"/><rect x="10" y="3" width="3" height="8" rx="1.5"/><rect x="11" y="13" width="3" height="8" rx="1.5"/>',
-  file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10ZM13 3v7h7"/>',
-  clip: '<path d="m8 13 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 0 1-6-6l9-9a6 6 0 0 1 8 8l-9 9"/>',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24">${ICONS[name] ?? ''}</svg>`;
 const LOGO = '<svg viewBox="0 0 24 24" fill="none" stroke="#ce9e33" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="6" r="2.4" fill="#ce9e33"/><circle cx="6" cy="17" r="2.4" fill="#ce9e33"/><circle cx="18" cy="17" r="2.4" fill="#ce9e33"/><path d="M12 8.5v3.5M10 13.2l-2.6 2M14 13.2l2.6 2" opacity=".8"/></svg>';
@@ -124,6 +123,7 @@ async function poll() {
     const r = await api(`/api/state?as=${viewer}&v=${version}`);
     pollFailures = 0;
     if (!r.unchanged) {
+      if (state?.task?.id !== r.view.task?.id) ui.attachment = null;
       state = r.view;
       version = r.version;
       render();
@@ -169,10 +169,14 @@ function setHTML(el, html, { stickBottom = false } = {}) {
   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   const active = document.activeElement;
   const key = active && el.contains(active) ? active.dataset.key : null;
+  const keyedValues = new Map(Array.from(el.querySelectorAll('input[data-key], select[data-key]'), (field) => [field.dataset.key, field.value]));
   const sel = key && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
   const value = key && 'value' in active ? active.value : null;
   el.innerHTML = html;
   el.__html = html;
+  for (const field of el.querySelectorAll('input[data-key], select[data-key]')) {
+    if (keyedValues.has(field.dataset.key)) field.value = keyedValues.get(field.dataset.key);
+  }
   if (key) {
     const again = el.querySelector(`[data-key="${key}"]`);
     if (again) {
@@ -324,7 +328,7 @@ async function boot() {
   app.addEventListener('click', onClick);
   app.addEventListener('submit', onSubmit);
   app.addEventListener('keydown', onKey);
-  app.addEventListener('change', onChange);
+  app.addEventListener('change', onFileChange);
   presets = await api('/api/presets').catch(() => []);
   poll();
 }
@@ -339,9 +343,6 @@ function waitingCount() {
 
 function render() {
   if (!state) return;
-  if (ui.groupDraft?.taskId !== state.task?.id) {
-    ui.groupDraft = state.task ? { taskId: state.task.id, text: '', file: null, error: '', busy: false } : null;
-  }
   if (!PAIRS.includes(viewer) && ui.view === 'dm') ui.view = 'team';
   const shell = app.querySelector('.shell');
   if (shell) {
@@ -403,6 +404,7 @@ function sidebarHTML() {
       <div class="nav-title">Workspace</div>
       ${item('board', icon('board'), `Board <small>${state.board.length || ''}</small>`)}
       ${item('memory', icon('memory'), 'Memory')}
+      ${item('files', icon('share'), 'Files')}
       ${item('connectors', icon('plug'), 'Connectors')}
       ${viewer === 'observer' ? item('research', icon('chart'), 'Research') : ''}
     </div>
@@ -427,6 +429,7 @@ function topbarHTML() {
     dm: `${icon('lock')} ${esc(pair(viewer)?.agentName ?? '')}`,
     board: `${icon('board')} Board`,
     memory: `${icon('memory')} Memory`,
+    files: `${icon('share')} Files`,
     connectors: `${icon('plug')} Connectors`,
     research: `${icon('chart')} Research`,
   };
@@ -468,7 +471,7 @@ function renderContent() {
   if (view === 'team') {
     setHTML($('feed'), state.task ? teamFeedHTML() : emptyTaskHTML(), { stickBottom: true });
     setHTML($('composer'), composerHTML('group'));
-    renderGroupDraft();
+    syncAttachment();
   } else if (view === 'dm') {
     setHTML($('feed'), dmFeedHTML(), { stickBottom: true });
     setHTML($('composer'), composerHTML('pair'));
@@ -477,6 +480,7 @@ function renderContent() {
     setHTML($('composer'), '<div class="composer-note">Agents coordinate here with team.message_agent: handoffs, questions, and work in progress. Humans read along.</div>');
   } else if (view === 'board') setHTML($('page'), boardHTML());
   else if (view === 'memory') setHTML($('page'), memoryHTML());
+  else if (view === 'files') setHTML($('page'), filesHTML());
   else if (view === 'connectors') setHTML($('page'), connectorsHTML());
   else if (view === 'research') setHTML($('page'), researchHTML());
 }
@@ -493,8 +497,7 @@ function emptyTaskHTML() {
 function avatarFor(m) {
   if (m.kind === 'system') return `<div class="avatar sys">${LOGO}</div>`;
   const p = pair(m.pairId);
-  if (!p) return `<div class="avatar guest">${m.source === 'slack' ? icon('slack') : esc(initials(m.authorLabel ?? 'Guest'))}</div>`;
-  return m.kind === 'agent' ? `<div class="avatar bot a-${m.pairId}">${icon('bot')}</div>` : `<div class="avatar a-${m.pairId}">${initials(p?.humanName)}</div>`;
+  return m.kind === 'agent' ? `<div class="avatar bot a-${m.pairId}">${icon('bot')}</div>` : `<div class="avatar a-${p?.id ?? 'observer'}">${esc(initials(p?.humanName ?? m.authorLabel ?? 'Guest'))}</div>`;
 }
 
 function traceFor(pairId, traceId) {
@@ -504,12 +507,9 @@ function traceFor(pairId, traceId) {
 }
 
 function messageHTML(m, { flaggable = false } = {}) {
-  if (m.kind === 'system') {
-    const done = m.text.startsWith('Done:');
-    return `<div class="sysline${done ? ' success' : ''}">${done ? icon('check') : ''} ${esc(m.text)} <time>${time(m.ts)}</time></div>`;
-  }
+  if (m.kind === 'system') return `<div class="sysline">${m.text.startsWith('Done:') ? `<span class="tag ok">${icon('check')} ${esc(m.text)}</span>` : esc(m.text)} <time>${time(m.ts)}</time></div>`;
   const p = pair(m.pairId);
-  const name = m.kind === 'agent' && p ? `${esc(p.agentName)} <span class="tag bot">AI</span> <small>for ${esc(first(p.humanName))}</small>` : esc(p?.humanName ?? m.authorLabel ?? 'Guest');
+  const name = m.kind === 'agent' ? `${esc(p?.agentName)} <span class="tag bot">AI</span> <small>for ${esc(first(p?.humanName))}</small>` : esc(p?.humanName ?? m.authorLabel ?? 'Guest');
   const tags = [
     m.viaDraft === 'direct' ? `<span class="tag ok">${icon('check')} approved by ${esc(first(p?.humanName))}</span>` : '',
     m.viaDraft === 'adapt' ? `<span class="tag ok">${icon('edit')} edited by ${esc(first(p?.humanName))}</span>` : '',
@@ -524,8 +524,8 @@ function messageHTML(m, { flaggable = false } = {}) {
       ${avatarFor(m)}
       <div class="msg-body">
         <div class="msg-head"><b>${name}</b><time>${time(m.ts)}</time>${tags}</div>
-        <div class="md">${md(messageText(m))}</div>
-        ${m.files?.length ? `<div class="file-chips">${m.files.map((id) => fileChip(id)).join('')}</div>` : ''}
+        <div class="md">${md(m.text)}</div>
+        ${(m.files ?? []).map(sharedFile).filter(Boolean).map(fileButton).join(' ')}
         ${
           m.kind === 'agent' && (trace || m.rationale)
             ? `<button class="why" data-act="trace" data-id="${m.id}">${icon('brain')} ${open ? 'Hide' : 'Show'} reasoning${trace ? ` · ${trace.steps.length} step${trace.steps.length === 1 ? '' : 's'}` : ''}</button>
@@ -542,35 +542,6 @@ function messageHTML(m, { flaggable = false } = {}) {
           : ''
       }
     </div>`;
-}
-
-const findFile = (id) => (state.files ?? []).find((f) => f.id === id);
-
-function messageText(m) {
-  const files = (m.files ?? []).map(findFile);
-  if (!files.length || files.some((f) => !f)) return m.text;
-  const labels = files.map((f) => `${f.name} [${f.id}]`).join(', ');
-  const footer = `${m.source === 'slack' ? 'Shared:' : 'Shared a file:'} ${labels}`;
-  if (m.text === footer) return '';
-  return m.text.endsWith(`\n${footer}`) ? m.text.slice(0, -footer.length - 1) : m.text;
-}
-
-function fileChip(id) {
-  const name = findFile(id)?.name ?? 'File no longer available';
-  return `<button type="button" class="btn sm file-chip" data-act="modal" data-modal="file" data-id="${esc(id)}" title="${esc(name)}">${icon('file')}<span>${esc(name)}</span></button>`;
-}
-
-function fileOwner(file) {
-  const source = file.source === 'slack' ? 'Slack' : file.source === 'app' ? 'Triad' : file.source || 'Unknown source';
-  return `${esc(source)} · Shared by ${esc(file.by || 'Unknown')}`;
-}
-
-function filesPanelHTML() {
-  const files = (state.files ?? []).slice().reverse().sort((a, b) => b.ts - a.ts);
-  return `<section class="p-sec">
-    <h4>${icon('file')} Files <em class="badge">${files.length}</em></h4>
-    ${files.length ? `<ul class="plain file-list">${files.map((f) => `<li>${fileChip(f.id)}<small>${fileOwner(f)}</small></li>`).join('')}</ul>` : '<p class="hint">No shared files yet.</p>'}
-  </section>`;
 }
 
 function traceHTML(t) {
@@ -653,72 +624,104 @@ function composerHTML(channel) {
   }
   const ph = channel === 'group' ? `Message #${state.workspace.channel}` : `Message ${me.agentName}`;
   return `<form class="composer" data-form="post" data-channel="${channel}">
-    <div class="compose-row">
-      ${channel === 'group' ? `<input type="file" id="team-file" hidden><button class="ghost" type="button" data-act="pick-file" title="Attach file (up to 3 MB)" aria-label="Attach file">${icon('clip')}</button>` : ''}
-      <textarea data-key="compose-${channel}" name="text" rows="1" placeholder="${esc(ph)}" aria-label="${esc(ph)}"></textarea>
-      <button class="send" type="submit" title="Send" aria-label="Send">${icon('send')}</button>
-    </div>
-    ${channel === 'group' ? '<div id="team-attachment"></div><div class="compose-error err" id="team-upload-error" role="alert"></div>' : ''}
+    ${channel === 'group' ? `<input type="file" id="attachment" hidden /><button class="ghost" type="button" data-act="attach" title="Attach a file" aria-label="Attach a file">${icon('plus')}</button><button class="btn sm" type="button" data-act="detach" title="Remove attachment" hidden></button>` : ''}
+    <textarea data-key="compose-${channel}" name="text" rows="1" placeholder="${esc(ph)}"></textarea>
+    <button class="send" type="submit" title="Send">${icon('send')}</button>
   </form>`;
 }
 
-function renderGroupDraft() {
-  const picker = $('team-file');
-  if (!picker || !ui.groupDraft) return;
-  const { text, file, busy, error } = ui.groupDraft;
-  const form = picker.form;
-  const ta = form.elements.text;
-  if (ta.value !== text) {
-    ta.value = text;
-    sizeComposer(ta);
+function fileButton(f) {
+  return `<button type="button" class="btn sm file-chip" data-act="modal" data-modal="file" data-id="${esc(f.id)}">${icon('share')} ${esc(f.name)}</button>`;
+}
+
+function filesHTML() {
+  const files = [...(state.files ?? [])].reverse();
+  return `<div class="page-head"><div><h2>Files</h2><p>Files shared with this team.</p></div></div>
+    ${files.length ? `<ul class="plain file-list">${files.map((f) =>
+      `<li>${fileButton(f)} <small>${esc(pair(f.by)?.humanName ?? f.by ?? 'Teammate')} · ${f.source === 'slack' ? 'Slack' : 'Triad'}</small></li>`
+    ).join('')}</ul>` : '<p class="muted">No files shared yet.</p>'}`;
+}
+
+function syncAttachment() {
+  const remove = document.querySelector('[data-act="detach"]');
+  if (!remove) return;
+  const form = remove.form;
+  remove.hidden = !ui.attachment;
+  remove.disabled = ui.uploading;
+  remove.textContent = ui.attachment ? `Remove ${ui.attachment.name}` : '';
+  form.querySelector('[data-act="attach"]').disabled = ui.uploading;
+  form.querySelector('.send').disabled = ui.uploading;
+}
+
+function onFileChange(e) {
+  if (e.target.id !== 'attachment') return;
+  const [file] = e.target.files;
+  e.target.value = '';
+  if (!file) return;
+  if (!file.size || file.size > 3 * 1024 * 1024) return toast(file.size ? 'Files up to 3 MB can be uploaded.' : 'The file is empty.');
+  ui.attachment = file;
+  syncAttachment();
+}
+
+async function postAttachment(file, text, textarea) {
+  ui.uploading = true;
+  syncAttachment();
+  try {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Could not read the file.'));
+      reader.readAsDataURL(file);
+    });
+    await api('/api/upload', { method: 'POST', body: JSON.stringify({ pairId: viewer, name: file.name, type: file.type, data, text }) });
+    ui.attachment = null;
+    if (textarea.value.trim() === text) textarea.value = '';
+    poll();
+  } catch (err) {
+    if (err.message !== 'unauthorized') toast(err.message);
+  } finally {
+    ui.uploading = false;
+    syncAttachment();
   }
-  ta.readOnly = busy;
-  form.querySelector('[data-act="pick-file"]').disabled = busy;
-  form.querySelector('.send').disabled = busy;
-  setHTML($('team-attachment'), file ? `<div class="compose-file">
-    ${icon('file')}<span title="${esc(file.name)}">${esc(file.name)}</span>
-    ${busy ? '<small role="status">Uploading…</small>' : `<button class="ghost" type="button" data-act="remove-file" title="Remove attachment" aria-label="Remove attachment">${icon('x')}</button>`}
-  </div>` : '');
-  const alert = $('team-upload-error');
-  if (alert.textContent !== error) alert.textContent = error;
 }
 
 // ---------- board ----------
 
 function boardHTML() {
-  if (!state.task) return emptyTaskHTML();
   const cols = ['todo', 'doing', 'blocked', 'done'];
+  const empty = { todo: 'No tasks queued', doing: 'Nothing in progress', blocked: 'No blockers', done: 'No completed tasks' };
   const card = (t) => {
     const owner = t.owner ? pair(t.owner) : null;
     const pending = t.artifacts.some((a) => a.status === 'needs_signoff');
     return `<button class="card" data-act="modal" data-modal="task-detail" data-id="${t.id}">
       <div class="card-title">${esc(t.title)}</div>
-      ${t.detail ? `<div class="card-detail">${esc(t.detail.slice(0, 120))}</div>` : ''}
-      ${t.due ? `<div class="card-detail">Due: ${esc(t.due)}</div>` : ''}
+      ${t.detail ? `<div class="card-detail task-summary">${esc(t.detail)}</div>` : ''}
       <div class="card-foot">
         ${owner ? `<span class="owner"><span class="avatar xs a-${owner.id}">${initials(owner.humanName)}</span>${esc(first(owner.humanName))}</span>` : '<span class="owner muted">Unassigned</span>'}
         ${t.artifacts.length ? `<span class="tag ${pending ? 'warn' : 'ok'}">${icon('check')} ${t.artifacts.length} deliverable${t.artifacts.length > 1 ? 's' : ''}${pending ? ' · needs sign-off' : ''}</span>` : ''}
       </div>
+      ${t.due ? `<div class="card-detail">Due ${esc(t.due)}</div>` : ''}
     </button>`;
   };
   return `
-    <div class="page-head"><div><h2>Team board</h2><p>Agents create, claim, and finish tasks here with the team tools. Click a card to read its deliverables.</p></div></div>
-    ${
-      state.board.length
-        ? `<div class="kanban">${cols
+    <div class="workspace-view board-view">
+    <div class="page-head workspace-head"><div><div class="eyebrow">Workspace / Tasks</div><h2>Team board</h2><p>See who owns each task, what’s blocked, and what’s ready to review.</p></div><span class="view-count">${state.board.length} ${state.board.length === 1 ? 'task' : 'tasks'}</span></div>
+    ${!state.task ? '<div class="view-callout"><span>Start a task to give the team something to work on.</span><button class="btn sm" data-act="modal" data-modal="task">New task</button></div>' : ''}
+    <div class="kanban">${cols
             .map((c) => {
               const items = state.board.filter((t) => t.status === c);
-              return `<section class="col"><header><span class="dot s-${c}"></span>${STATUS_LABEL[c]}<small>${items.length}</small></header>${items.map(card).join('') || '<div class="col-empty">Nothing here</div>'}</section>`;
+              return `<section class="col"><header><span class="dot s-${c}"></span><h3>${STATUS_LABEL[c]}</h3><small>${items.length}</small></header>${items.map(card).join('') || `<div class="col-empty">${empty[c]}</div>`}</section>`;
             })
-            .join('')}</div>`
-        : `<div class="empty-card">${icon('board')}<div><b>The board is empty.</b><p>Ask in #${esc(state.workspace.channel)} for the agents to split the work, or press <b>Run agents</b>.</p></div></div>`
-    }`;
+            .join('')}</div>
+    ${state.task && !state.board.length ? '<p class="board-tip">Run agents to start splitting work across the team.</p>' : ''}
+    </div>`;
 }
 
 // ---------- memory ----------
 
 function memoryHTML() {
-  const typeTag = (type) => `<span class="tag t-${type}">${type}</span>`;
+  const typeNames = { fact: 'Fact', decision: 'Decision', plan: 'Plan', question: 'Question', thought: 'Thought', todo: 'To-do', worklog: 'Work log' };
+  const typeTag = (type) => `<span class="tag t-${esc(type)}">${esc(typeNames[type] ?? type)}</span>`;
   const src = (s) => {
     if (!s) return 'system';
     const p = pair(s.pairId);
@@ -730,7 +733,7 @@ function memoryHTML() {
   const team = state.global
     .map(
       (i) => `<li class="mem">
-      ${typeTag(i.type)}<div class="mem-text">${esc(i.text)}<small>from ${src(i.source)}${i.signedOffBy ? ` · signed off by ${esc(first(pair(i.signedOffBy)?.humanName))}` : ''}</small></div>
+      <div class="mem-text">${typeTag(i.type)}<div class="mem-copy">${esc(i.text)}</div><small>From ${src(i.source)}${i.signedOffBy ? ` · signed off by ${esc(first(pair(i.signedOffBy)?.humanName))}` : ''}</small></div>
       ${i.status === 'needs_signoff' ? (canEditTeam ? `<button class="btn sm warn" data-act="signoff" data-id="${i.id}">Sign off</button>` : '<span class="tag warn">needs sign-off</span>') : ''}
       ${canEditTeam ? `<button class="ghost" data-act="rm-mem" data-scope="global" data-id="${i.id}" title="Remove">${icon('x')}</button>` : ''}
     </li>`
@@ -742,65 +745,110 @@ function memoryHTML() {
     .reverse()
     .map(
       (n) => `<li class="mem ${n.type}">
-      ${typeTag(n.type)}<div class="mem-text">${esc(n.text)}<small>${n.source?.kind === 'system' ? 'task brief' : n.source?.kind === 'human' ? 'you' : esc(pair(viewer)?.agentName)} · ${time(n.ts)}${n.shared ? ' · shared with team' : ''}</small></div>
+      <div class="mem-text">${typeTag(n.type)}<div class="mem-copy">${esc(n.text)}</div><small>${n.source?.kind === 'system' ? 'Task brief' : n.source?.kind === 'human' ? 'You' : esc(pair(viewer)?.agentName)} · ${time(n.ts)}${n.shared ? ' · Shared with team' : ''}</small></div>
       ${!n.shared && n.type !== 'worklog' ? `<button class="ghost" data-act="share" data-id="${n.id}" title="Share with the team">${icon('share')}</button>` : ''}
       <button class="ghost" data-act="rm-mem" data-scope="pair" data-id="${n.id}" title="Remove">${icon('x')}</button>
     </li>`
     )
     .join('');
   const addForm = (scope, types) => `<form class="add-mem" data-form="memory" data-scope="${scope}">
-      <select name="type">${types.map((t) => `<option>${t}</option>`).join('')}</select>
-      <input class="input" name="text" data-key="mem-${scope}" placeholder="${scope === 'global' ? 'Add something the whole team should know' : 'Add a private note for your agent'}" />
-      <button class="btn" type="submit">Add</button>
+      <input class="input" name="text" data-key="mem-${scope}" aria-label="${scope === 'global' ? 'Team note' : 'Private note'}" placeholder="${scope === 'global' ? 'Write a team note…' : 'Write a private note…'}" required />
+      <select name="type" data-key="type-${scope}" aria-label="Note type">${types.map((t) => `<option value="${t}">${typeNames[t]}</option>`).join('')}</select>
+      <button class="btn sm" type="submit">${icon('plus')} Add note</button>
     </form>`;
   return `
-    <div class="page-head"><div><h2>Memory</h2><p>Team memory is shared by every agent. Private memory belongs to one teammate and their agent: their notes, their thoughts from the DM, and the agent's work log.</p></div></div>
+    <div class="workspace-view memory-view">
+    <div class="page-head workspace-head"><div><div class="eyebrow">Workspace / Notes</div><h2>Memory</h2><p>Keep shared context and private notes in one place.</p></div></div>
     <div class="mem-grid">
       <section class="box">
-        <header><h3>${icon('memory')} Team memory</h3><small>${state.global.length} items</small></header>
+        <header><h3>${icon('memory')} Team memory</h3><span class="view-count">${state.global.length}</span></header>
+        <p class="mem-scope">Visible to the whole team.</p>
         ${canEditTeam ? addForm('global', ['fact', 'decision', 'plan', 'question']) : ''}
-        <ul class="mem-list">${team || '<li class="muted pad">Nothing yet. Agents add facts here as they work, and you can share private notes.</li>'}</ul>
+        <ul class="mem-list">${team || '<li class="mem-empty"><b>No team notes yet</b><span>Add a note or share one from private memory.</span></li>'}</ul>
       </section>
       ${
         PAIRS.includes(viewer)
           ? `<section class="box private">
-              <header><h3>${icon('lock')} Your private memory</h3><small>only you and ${esc(pair(viewer).agentName)}</small></header>
+              <header><h3>${icon('lock')} Private memory</h3><span class="view-count">${notes.length}</span></header>
+              <p class="mem-scope">For you and ${esc(pair(viewer).agentName)}. The observer can also view these notes.</p>
               ${addForm('pair', ['fact', 'thought', 'todo'])}
-              <ul class="mem-list">${privateList || '<li class="muted pad">No private notes yet.</li>'}</ul>
+              <ul class="mem-list">${privateList || '<li class="mem-empty"><b>No private notes yet</b><span>Write a note for yourself and your agent.</span></li>'}</ul>
             </section>`
-          : `<section class="box"><header><h3>${icon('lock')} Private memories</h3></header>${PAIRS.map((id) => `<div class="obs-mem"><b>${esc(pair(id).humanName)}</b><ul class="mem-list">${(state.all?.[id]?.notes ?? []).slice(-8).reverse().map((n) => `<li class="mem">${typeTag(n.type)}<div class="mem-text">${esc(n.text)}</div></li>`).join('') || '<li class="muted pad">Empty</li>'}</ul></div>`).join('')}</section>`
+          : `<section class="box private"><header><h3>${icon('lock')} Private memories</h3></header><p class="mem-scope">Observer view · Recent notes by participant</p>${PAIRS.map((id) => `<div class="obs-mem"><h4>${esc(pair(id).humanName)}</h4><ul class="mem-list">${(state.all?.[id]?.notes ?? []).slice(-8).reverse().map((n) => `<li class="mem"><div class="mem-text">${typeTag(n.type)}<div class="mem-copy">${esc(n.text)}</div></div></li>`).join('') || '<li class="mem-empty">No notes yet</li>'}</ul></div>`).join('')}</section>`
       }
-    </div>`;
+    </div></div>`;
 }
 
 // ---------- connectors ----------
+
+const CONNECTOR_ART = {
+  slack: ['#472542', '#f4a994', 'SL', 'Team conversation', 'Bring team threads and agent replies into Slack.', 'chat'],
+  github: ['#252a46', '#b6a6ff', 'GH', 'Pull request review', 'Let agents read code changes and draft reviews.', 'code'],
+  linear: ['#302451', '#b6a0ff', 'LI', 'Issue tracking', 'Turn team tasks into issues and keep their status up to date.', 'rows'],
+  notion: ['#34302c', '#f0d7b1', 'NO', 'Docs & wikis', 'Read briefs and publish finished work to team pages.', 'docs'],
+  'google-drive': ['#163d34', '#8ee5ba', 'GD', 'Shared files', 'Give agents access to project files and notes.', 'tiles'],
+  jira: ['#1b3657', '#8dbdff', 'JI', 'Issues & knowledge', 'Connect project tickets and team documentation.', 'lanes'],
+  web: ['#45331b', '#efc575', 'WB', 'Public research', 'Read public web pages for research and context.', 'search'],
+};
+
+function connectorArt(c) {
+  return CONNECTOR_ART[c.id] ?? ['#28343a', '#a8d7e8', 'MC', 'Custom connector', c.why ?? 'Connect an MCP server.', 'tiles'];
+}
+
+function connectorCover(c) {
+  const [ink, accent, , category, , layout] = connectorArt(c);
+  const drawings = {
+    chat: '<path fill="currentColor" opacity=".25" d="M92 48h170v21H92zm47 34h145v22H139z"/><path stroke="currentColor" stroke-width="3" d="M104 58h81m-34 34h95"/><circle fill="currentColor" cx="73" cy="58" r="8"/><circle fill="currentColor" cx="123" cy="93" r="8"/>',
+    code: '<path stroke="currentColor" stroke-width="3" opacity=".75" d="M73 49h80m-68 13h139m-139 13h95m-107 13h175m-163 13h124"/><path fill="currentColor" opacity=".2" d="M67 68h194v14H67z"/>',
+    rows: '<path fill="currentColor" opacity=".22" d="M65 47h212v16H65zm0 22h212v16H65zm0 22h212v16H65z"/><path stroke="currentColor" stroke-width="3" d="M89 55h111m-111 22h76m-76 22h130"/><path fill="currentColor" d="M73 52h6v6h-6zm0 22h6v6h-6zm0 22h6v6h-6z"/>',
+    docs: '<path fill="currentColor" opacity=".22" d="M83 47h168v63H83z"/><path stroke="currentColor" stroke-width="3" d="M96 60h84m-84 14h137m-137 10h120m-120 10h93"/>',
+    tiles: '<path fill="currentColor" opacity=".23" d="M66 51h63v50H66zm70 0h63v50h-63zm70 0h63v50h-63z"/><path stroke="currentColor" stroke-width="2.5" d="M77 88h38m32 0h38m32 0h38"/><path fill="currentColor" d="M77 64h12v12H77zm70 0h12v12h-12zm70 0h12v12h-12z"/>',
+    lanes: '<path fill="currentColor" opacity=".14" d="M63 48h66v63H63zm74 0h66v63h-66zm74 0h66v63h-66z"/><path stroke="currentColor" stroke-width="3" d="M72 56h24m50 0h24m50 0h24"/><path fill="currentColor" opacity=".55" d="M72 65h48v11H72zm0 17h48v11H72zm74-17h48v11h-48zm74 0h48v11h-48zm0 17h48v11h-48zm0 16h48v7h-48z"/>',
+    search: '<rect x="71" y="46" width="198" height="19" rx="8" fill="currentColor" opacity=".24"/><circle cx="87" cy="55" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-width="2" d="m90 58 4 4m9-7h76m-98 23h133m-133 9h86m-86 12h114m-114 9h68"/><path fill="currentColor" opacity=".25" d="M224 73h38v38h-38z"/>',
+  };
+  return `<div class="conn-cover" style="--conn-ink:${ink};--conn-accent:${accent}">
+    <svg viewBox="0 0 340 132" width="340" height="132" aria-hidden="true">
+      <circle cx="293" cy="36" r="75" fill="currentColor" opacity=".1"/><circle cx="49" cy="124" r="60" fill="currentColor" opacity=".08"/>
+      <rect x="49" y="19" width="242" height="105" rx="8" fill="#14141b" opacity=".9" stroke="currentColor" stroke-opacity=".35"/>
+      <path d="M49 37h242" stroke="currentColor" opacity=".25"/><circle cx="62" cy="28" r="2" fill="currentColor"/><circle cx="70" cy="28" r="2" fill="currentColor" opacity=".65"/><circle cx="78" cy="28" r="2" fill="currentColor" opacity=".4"/>
+      ${drawings[layout]}
+    </svg><span>${category}</span></div>`;
+}
+
+function connectorStatus(c) {
+  if (c.probe && !c.probe.ok) return '<span class="tag warn">Check failed</span>';
+  return { ready: '<span class="tag ok">Connected</span>', not_configured: '<span class="tag">Not configured</span>', local_only: '<span class="tag warn">Local only</span>' }[c.status] ?? '';
+}
 
 function connectorsHTML() {
   if (!ui.connectors) {
     loadConnectors();
     return '<div class="muted pad">Loading connectors…</div>';
   }
-  const statusTag = { ready: '<span class="tag ok">Connected</span>', not_configured: '<span class="tag">Not configured</span>', local_only: '<span class="tag warn">Local only</span>' };
+  const connected = ui.connectors.filter((c) => c.status === 'ready' && c.probe?.ok !== false).length;
   return `
-    <div class="page-head">
-      <div><h2>Connectors</h2><p>Agents reach other platforms through the Model Context Protocol (MCP). Read tools run freely. Write tools follow the approval rules: they run on their own only in Agent only mode on low-stakes tasks, and otherwise wait for a human.</p></div>
+    <div class="workspace-view connectors-view">
+    <div class="page-head workspace-head">
+      <div><div class="eyebrow">Workspace / Integrations</div><h2>Connectors</h2><p>Connect the tools your agents use to read, research, and get work done.</p></div>
       <button class="btn" data-act="probe" ${ui.probing ? 'disabled' : ''}>${icon('refresh')} ${ui.probing ? 'Testing…' : 'Test connections'}</button>
     </div>
+    <div class="conn-section-title"><h3>All connectors</h3><span class="view-count">${connected} connected</span></div>
     <div class="conn-grid">
-      ${ui.connectors
-        .map(
-          (c) => `<section class="box conn">
-          <header><h3>${esc(c.label)}</h3>${statusTag[c.status] ?? ''}</header>
-          <p>${esc(c.why ?? '')}</p>
-          <div class="conn-meta"><span class="tag">${c.transport}</span>${c.env?.length ? c.env.map((e) => `<code>${esc(e)}</code>`).join('') : ''}</div>
-          ${c.probe ? (c.probe.ok ? `<div class="probe ok">${icon('check')} ${c.probe.tools} tools available</div>` : `<div class="probe err">${icon('alert')} ${esc(c.probe.error)}</div>`) : ''}
-          ${c.tools?.length ? `<details><summary>Tools</summary><ul class="tool-list">${c.tools.map((t) => `<li><code>${esc(t.name)}</code>${t.readOnly ? '' : '<span class="tag warn">write</span>'}<small>${esc(t.description)}</small></li>`).join('')}</ul></details>` : ''}
-          ${c.status !== 'ready' && c.setup ? `<details><summary>How to connect</summary><div class="md">${md(c.setup)}</div></details>` : ''}
-        </section>`
-        )
-        .join('')}
+      ${ui.connectors.map((c) => {
+        const [ink, accent, mark, , description] = connectorArt(c);
+        return `<button type="button" class="conn-card" data-act="modal" data-modal="connector" data-id="${esc(c.id)}">
+          ${connectorCover(c)}
+          <div class="conn-card-body">
+            <div class="conn-card-title"><span class="conn-mark" style="--conn-ink:${ink};--conn-accent:${accent}">${mark}</span><h3>${esc(c.label)}</h3></div>
+            <p>${esc(description)}</p>
+            <div class="conn-card-foot">${connectorStatus(c)}<span>${c.status === 'ready' ? 'Details' : 'Setup'} <span aria-hidden="true">→</span></span></div>
+          </div>
+        </button>`;
+      }).join('')}
     </div>
-    <div class="box note">${icon('help')}<div><b>Add any MCP server</b><p>Set <code>MCP_SERVERS</code> to a JSON list such as <code>[{"id":"jira","url":"https://…/mcp","headers":{"Authorization":"Bearer \${JIRA_TOKEN}"}}]</code>, or add <code>mcp.config.json</code> next to <code>server.js</code>. Servers that run as a local command work on your machine but not on Vercel.</p></div></div>`;
+    ${ui.connectors.length ? '' : '<p class="view-callout">No connectors loaded. Use Test connections to try again.</p>'}
+    <details class="conn-custom"><summary>Using a custom MCP server?</summary><p>Set <code>MCP_SERVERS</code> to a JSON list of remote servers, or add <code>mcp.config.json</code> next to <code>server.js</code>. Local command servers only work when you run Triad locally.</p></details>
+    </div>`;
 }
 
 async function loadConnectors(probe = false) {
@@ -862,25 +910,6 @@ function researchHTML() {
 
 // ---------- right panel ----------
 
-function reviewHTML(args = {}) {
-  const { url, event, body, repo, number, comments } = args ?? {};
-  const supplied = webURL(url);
-  const repoName = String(repo ?? '').replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '');
-  const prNumber = Number(number);
-  const target = supplied?.origin === 'https://github.com' && /^\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?:\/|$)/.test(supplied.pathname)
-    ? supplied
-    : !url && /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(prNumber) && prNumber > 0
-      ? webURL(`https://github.com/${repoName}/pull/${prNumber}`)
-      : null;
-  const verdict = ['APPROVE', 'REQUEST_CHANGES', 'COMMENT'].includes(event) ? event : 'COMMENT';
-  return `<div class="review">
-    <div><b>Pull request:</b> ${target ? externalLink(target, target.href) : esc(url || (repoName && number ? `${repoName} #${number}` : 'No pull request specified'))}</div>
-    <div><b>Review event:</b> <span class="tag ${verdict === 'APPROVE' ? 'ok' : verdict === 'REQUEST_CHANGES' ? 'warn' : ''}">${verdict}</span></div>
-    <div class="md draft-text">${body ? md(body) : '<span class="muted">No review body.</span>'}</div>
-    ${Array.isArray(comments) && comments.length ? `<details><summary>Line comments (${comments.length})</summary><pre>${esc(JSON.stringify(comments, null, 2))}</pre></details>` : ''}
-  </div>`;
-}
-
 function effectLine(e) {
   const owner = (id) => (id ? esc(first(pair(id)?.humanName)) : 'nobody');
   switch (e.type) {
@@ -895,7 +924,7 @@ function effectLine(e) {
     case 'message_agent':
       return `${icon('bot')} Message ${esc(pair(e.to)?.agentName)}: ${esc(e.text.slice(0, 140))}`;
     case 'external_action':
-      return `${icon('plug')} Run <code>${esc(e.tool)}</code>${e.tool === 'github.create_pr_review' ? reviewHTML(e.args) : `<details><summary>Arguments</summary><pre>${esc(JSON.stringify(e.args, null, 2))}</pre></details>`}`;
+      return `${icon('plug')} Run <code>${esc(e.tool)}</code><details><summary>Arguments</summary><pre>${esc(JSON.stringify(e.args, null, 2))}</pre></details>`;
     default:
       return esc(e.type);
   }
@@ -934,7 +963,7 @@ function panelHTML() {
     .map(
       (a) => `<div class="draft approval">
       <div class="draft-head">${icon('plug')} ${esc(pair(a.pairId)?.agentName)} wants to run <code>${esc(a.tool)}</code></div>
-      ${a.tool === 'github.create_pr_review' ? reviewHTML(a.args) : `<pre>${esc(JSON.stringify(a.args, null, 2))}</pre>`}
+      ${approvalPreview(a)}
       ${me.mode === 'agent' ? '<p class="hint">Switch to a mode where you take part to approve.</p>' : `<div class="row"><button class="btn sm primary" data-act="action" data-id="${a.id}" data-decision="approve">Approve</button><button class="btn sm ghost-danger" data-act="action" data-id="${a.id}" data-decision="reject">Reject</button></div>`}
     </div>`
     )
@@ -970,12 +999,22 @@ function panelHTML() {
     <section class="p-sec"><h4>How you work on this task</h4>${modeSel}</section>
     ${drafts ? `<section class="p-sec"><h4>Waiting for you <em class="badge">${mine.drafts.length}</em></h4>${drafts}</section>` : ''}
     ${approvals || signoffHTML ? `<section class="p-sec"><h4>Team approvals <em class="badge">${pendingApprovals.length + signoffs.length}</em></h4>${approvals}${signoffHTML}</section>` : ''}
-    ${filesPanelHTML()}
     <section class="p-sec"><h4>${icon('brain')} Recent reasoning</h4>${recent || '<p class="hint">Each turn your agent plans, uses tools, and gets reviewed. The steps appear here.</p>'}</section>`;
 }
 
+function approvalPreview(a) {
+  if (a.tool !== 'github.create_pr_review') return `<pre>${esc(JSON.stringify(a.args, null, 2))}</pre>`;
+  const { url = '', event = 'COMMENT', body = '', comments } = a.args ?? {};
+  const pr = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+\/?$/i.test(url)
+    ? `<a href="${esc(url)}" target="_blank" rel="noopener">Open pull request</a>`
+    : '';
+  return `<div class="row"><span class="tag">${esc(event)}</span>${pr}</div>
+    <div class="md draft-text">${md(body)}</div>
+    ${Array.isArray(comments) && comments.length ? `<details><summary>${comments.length} inline comment${comments.length === 1 ? '' : 's'}</summary><pre>${esc(JSON.stringify(comments, null, 2))}</pre></details>` : ''}`;
+}
+
 function observerPanelHTML() {
-  const approvals = state.approvals.slice(-8).reverse().map((a) => `<li><code>${esc(a.tool)}</code> <span class="tag ${a.status === 'done' ? 'ok' : a.status === 'pending' ? 'warn' : ''}">${a.status}</span><small>${esc(pair(a.pairId)?.agentName)}</small>${a.tool === 'github.create_pr_review' ? `<details><summary>Review details</summary>${reviewHTML(a.args)}</details>` : ''}</li>`).join('');
+  const approvals = state.approvals.slice(-8).reverse().map((a) => `<li><code>${esc(a.tool)}</code> <span class="tag ${a.status === 'done' ? 'ok' : a.status === 'pending' ? 'warn' : ''}">${a.status}</span><small>${esc(pair(a.pairId)?.agentName)}</small></li>`).join('');
   return `
     <section class="p-sec"><h4>Team</h4>
       ${state.pairs
@@ -987,7 +1026,6 @@ function observerPanelHTML() {
       <p class="hint">Badges show pending drafts per teammate.</p>
     </section>
     <section class="p-sec"><h4>Outside-platform actions</h4><ul class="plain">${approvals || '<li class="muted">None yet</li>'}</ul></section>
-    ${filesPanelHTML()}
     <section class="p-sec"><h4>Queue</h4><p class="hint">${state.queued ? `${state.queued} job${state.queued > 1 ? 's' : ''} waiting` : 'Idle'}</p></section>`;
 }
 
@@ -995,17 +1033,26 @@ function observerPanelHTML() {
 
 function modalHTML() {
   if (!ui.modal) return '';
+  if (ui.modal.type === 'connector') {
+    const c = ui.connectors?.find((item) => item.id === ui.modal.id);
+    if (!c) return '';
+    return `<div class="overlay" data-act="close"><div class="dialog wide connector-dialog" role="dialog" aria-labelledby="connector-title">
+      <header><div><h3 id="connector-title">${esc(c.label)}</h3>${connectorStatus(c)}</div><button class="ghost" type="button" data-act="close" aria-label="Close connector details">${icon('x')}</button></header>
+      <p>${esc(c.why ?? connectorArt(c)[4])}</p>
+      <div class="conn-meta"><span class="tag">${esc(c.transport)}</span></div>
+      ${c.probe ? (c.probe.ok ? `<div class="probe ok">${icon('check')} ${esc(c.probe.tools)} tools available</div>` : `<div class="probe err">${icon('alert')} ${esc(c.probe.error)}</div>`) : ''}
+      ${c.setup ? `<section><h4>Setup</h4><div class="md">${md(c.setup)}</div><div class="conn-meta">${(c.env ?? []).map((e) => `<code>${esc(e)}</code>`).join('')}</div></section>` : ''}
+      ${c.tools?.length ? `<section><h4>Available tools</h4><ul class="tool-list">${c.tools.map((t) => `<li><code>${esc(t.name)}</code>${t.readOnly ? '' : '<span class="tag warn">Write</span>'}<small>${esc(t.description)}</small></li>`).join('')}</ul></section>` : ''}
+      <p class="hint">Writes may require human approval, depending on the task and agent mode.</p>
+    </div></div>`;
+  }
   if (ui.modal.type === 'file') {
-    const file = findFile(ui.modal.id);
-    const url = file?.source === 'slack' ? webURL(file.url) : null;
-    return `<div class="overlay" data-act="close"><div class="dialog file-dialog" role="dialog" aria-modal="true" aria-labelledby="file-title">
-      <header><div><h3 id="file-title">${esc(file?.name ?? 'File no longer available')}</h3>${file ? `<small>${fileOwner(file)}</small>` : ''}</div>
-      <button class="ghost" data-act="close" aria-label="Close file preview">${icon('x')}</button></header>
-      ${file ? `<div class="sub">Extracted text preview</div>
-        ${file.preview ? `<pre>${esc(file.preview)}${file.chars > file.preview.length ? '…' : ''}</pre>` : '<p class="hint">No text preview available.</p>'}
-        ${file.note ? `<p class="hint">${esc(file.note)}</p>` : ''}
-        ${file.truncated ? '<p class="hint">The stored text was truncated.</p>' : ''}
-        ${url ? `<p>${externalLink(url, 'Open in Slack')}</p>` : ''}` : '<p class="hint">Only the most recent shared files are kept.</p>'}
+    const f = sharedFile(ui.modal.id);
+    if (!f) return '';
+    return `<div class="overlay" data-act="close"><div class="dialog wide" role="dialog" aria-label="File preview">
+      <header><h3>${esc(f.name)}</h3><button class="ghost" type="button" data-act="close" aria-label="Close preview">${icon('x')}</button></header>
+      ${f.note ? `<p>${esc(f.note)}</p>` : ''}
+      ${f.preview ? `<pre class="file-preview">${esc(f.preview)}</pre>` : '<p class="muted">No text preview available.</p>'}
     </div></div>`;
   }
   if (ui.modal.type === 'task') {
@@ -1033,7 +1080,7 @@ function modalHTML() {
     const who = (by) => (by?.pairId ? `${esc(by.kind === 'agent' ? pair(by.pairId)?.agentName : pair(by.pairId)?.humanName)}` : 'system');
     return `<div class="overlay" data-act="close"><div class="dialog wide" role="dialog">
       <header><div><h3>${esc(t.title)}</h3><small>${STATUS_LABEL[t.status]} · ${t.owner ? `owner ${esc(pair(t.owner)?.humanName)}` : 'unassigned'}</small></div><button class="ghost" data-act="close">${icon('x')}</button></header>
-      ${t.due ? `<p class="muted">Due: ${esc(t.due)}</p>` : ''}
+      ${t.due ? `<p>Due ${esc(t.due)}</p>` : ''}
       ${t.detail ? `<p>${esc(t.detail)}</p>` : ''}
       ${
         t.artifacts.length
@@ -1088,12 +1135,6 @@ function onClick(e) {
       ui.drawer = false;
     },
     trace: () => (ui.traces.has(id) ? ui.traces.delete(id) : ui.traces.add(id)),
-    'pick-file': () => $('team-file')?.click(),
-    'remove-file': () => {
-      if (!ui.groupDraft || ui.groupDraft.busy) return;
-      ui.groupDraft.file = null;
-      ui.groupDraft.error = '';
-    },
     flag: () => (ui.flagOpen = ui.flagOpen === id ? null : id),
     friction: () => {
       ui.flagOpen = null;
@@ -1127,6 +1168,11 @@ function onClick(e) {
       toast('Agents are taking a turn.');
     },
     modal: () => (ui.modal = { type: el.dataset.modal, id }),
+    attach: () => $('attachment')?.click(),
+    detach: () => {
+      ui.attachment = null;
+      syncAttachment();
+    },
     close: () => (ui.modal = null),
     preset: async () => {
       ui.modal = null;
@@ -1141,69 +1187,6 @@ function onClick(e) {
   };
   handlers[a]?.();
   render();
-  if (a === 'modal' && ui.modal?.type === 'file') $('modal').querySelector('button')?.focus();
-  if (a === 'remove-file') $('composer').querySelector('[data-act="pick-file"]')?.focus();
-}
-
-function uploadValidation(file) {
-  if (!file.size) return 'The file is empty. Choose another file or remove the attachment.';
-  if (file.size > UPLOAD_LIMIT) return 'Files up to 3 MB can be uploaded. Choose a smaller file or remove the attachment.';
-  return '';
-}
-
-function onChange(e) {
-  const picker = e.target;
-  if (picker.id !== 'team-file' || ui.groupDraft?.busy || !picker.files.length) return;
-  const file = picker.files[0];
-  picker.value = '';
-  ui.groupDraft.file = file;
-  ui.groupDraft.error = uploadValidation(file);
-  renderGroupDraft();
-}
-
-function readBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
-    reader.onerror = reader.onabort = () => reject(new Error('Could not read the file. Try selecting it again.'));
-    reader.readAsDataURL(file);
-  });
-}
-
-async function submitGroup(ta) {
-  const draft = ui.groupDraft;
-  if (!draft || draft.busy) return;
-  const { file } = draft;
-  draft.text = ta.value;
-  const text = draft.text.trim();
-  if (!file) {
-    if (!text) return;
-    draft.text = '';
-    renderGroupDraft();
-    if (!(await act('post', { pairId: viewer, channel: 'group', text })) && !draft.text) {
-      draft.text = text;
-      renderGroupDraft();
-    }
-    return;
-  }
-  draft.error = uploadValidation(file);
-  if (draft.error) return renderGroupDraft();
-
-  draft.busy = true;
-  renderGroupDraft();
-  try {
-    const data = await readBase64(file);
-    if (ui.groupDraft !== draft) return;
-    await api('/api/upload', { method: 'POST', body: JSON.stringify({ pairId: viewer, name: file.name, type: file.type, data, text }) });
-    draft.file = null;
-    draft.text = '';
-    poll();
-  } catch (err) {
-    if (err.message !== 'unauthorized') draft.error = err.message;
-  } finally {
-    draft.busy = false;
-    renderGroupDraft();
-  }
 }
 
 async function onSubmit(e) {
@@ -1214,14 +1197,21 @@ async function onSubmit(e) {
   const kind = form.dataset.form;
   if (kind === 'post') {
     const ta = form.querySelector('textarea');
-    if (form.dataset.channel === 'group') return submitGroup(ta);
     const text = ta.value.trim();
+    if (form.dataset.channel === 'group') {
+      if (ui.uploading) return;
+      if (ui.attachment) return postAttachment(ui.attachment, text, ta);
+    }
     if (!text) return;
     ta.value = '';
     if (!(await act('post', { pairId: viewer, channel: form.dataset.channel, text }))) ta.value = text;
   } else if (kind === 'memory') {
     if (!data.text?.trim()) return;
-    if (await act('addMemory', { pairId: viewer, scope: form.dataset.scope, type: data.type, text: data.text })) form.reset();
+    const scope = form.dataset.scope;
+    if (await act('addMemory', { pairId: viewer, scope, noteType: data.type, text: data.text })) {
+      const current = app.querySelector(`form[data-scope="${scope}"]`);
+      if (current?.elements.text.value === data.text && current.elements.type.value === data.type) current.reset();
+    }
   } else if (kind === 'revise') {
     ui.revising = null;
     act('reviewDraft', { pairId: viewer, draftId: form.dataset.id, action: 'revise', feedback: data.feedback });
@@ -1250,16 +1240,11 @@ function onKey(e) {
   }
 }
 
-function sizeComposer(ta) {
-  ta.style.height = 'auto';
-  ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
-}
-
 app.addEventListener('input', (e) => {
   const ta = e.target.closest('.composer textarea');
   if (ta) {
-    if (ta.form.dataset.channel === 'group' && ui.groupDraft) ui.groupDraft.text = ta.value;
-    sizeComposer(ta);
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
   }
 });
 

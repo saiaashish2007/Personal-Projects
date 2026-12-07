@@ -438,7 +438,7 @@ Action types:
 | `reviewDraft` | `pairId`, `draftId`, `action` (`approve` / `edit` / `explain` / `revise` / `reject`), optional `text` or `feedback` |
 | `decideAction` | `pairId`, `approvalId`, `decision` (`approve` / `reject`) for an outside write on the approvals list |
 | `flagFriction` | `pairId`, `messageId`, `source` (`me` / `agent` / `both`) |
-| `addMemory` | `pairId`, `scope` (global or pair), `type`, `text` |
+| `addMemory` | `pairId`, `scope` (global or pair), `noteType`, `text` |
 | `shareNote` | `pairId`, `noteId` |
 | `signOff` | `pairId`, `itemId` |
 | `removeMemory` | `pairId`, `scope`, `itemId` |

@@ -172,6 +172,24 @@ test('PR references are parsed from links or owner/name + number', () => {
   assert.deepEqual(parseRef({ repo: 'https://github.com/a/b.git', number: '3' }), { repo: 'a/b', number: 3 });
 });
 
+test('POST /api/action saves both private and team notes with their selected note types', async () => {
+  const store = createStore();
+  const call = (path, body) => handleApi(new Request(`http://x/api/${path}`, body && {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }), { store, waitUntil: () => {} });
+  assert.equal((await call('action', { type: 'createTask', preset: PRESETS[0].key })).status, 200);
+  for (const [scope, noteType, text] of [['pair', 'thought', 'Private test note'], ['global', 'question', 'Shared test question']]) {
+    assert.equal((await call('action', { type: 'addMemory', pairId: 'A', scope, noteType, text })).status, 200);
+  }
+  const a = (await (await call('state?as=A')).json()).view;
+  const b = (await (await call('state?as=B')).json()).view;
+  assert.ok(a.mine.notes.some((n) => n.text === 'Private test note' && n.type === 'thought'));
+  assert.ok(!JSON.stringify(b).includes('Private test note'));
+  assert.ok(b.global.some((n) => n.text === 'Shared test question' && n.type === 'question'));
+});
+
 test('POST /api/upload shares a file into the team thread', async () => {
   const store = createStore();
   const waitUntil = () => {};
